@@ -1,0 +1,1538 @@
+Description: Report authenticated ET171 matches before image cleanup finishes
+ Report matches early for USB release 0x6055 only after authenticating the
+ Identify MAC and matching the print ID against the requested print or gallery.
+ Submit Clear Up Image before reporting; keep the device busy until the exact
+ reply arrives. Reject further commands on that handle if cleanup fails.
+ .
+ Include transport-shim regressions for match ordering, cancellation,
+ suspend handoff, and cleanup failures.
+Forwarded: no
+
+diff --git a/libfprint/drivers/egismoc/egismoc.c b/libfprint/drivers/egismoc/egismoc.c
+--- a/libfprint/drivers/egismoc/egismoc.c
++++ b/libfprint/drivers/egismoc/egismoc.c
+@@ -45,6 +45,8 @@
+   gint64          wait_finger_start;
+   GCancellable   *interrupt_cancellable;
+   gboolean        dev_init_done;
++  gboolean        cleanup_pending;
++  gboolean        cleanup_failed;
+ };
+ 
+ G_DEFINE_TYPE (FpiDeviceEgisMoc, fpi_device_egismoc, FP_TYPE_SDCP_DEVICE);
+@@ -197,12 +199,25 @@
+ }
+ 
+ static void
++egismoc_cleanup_sent_cb (FpiUsbTransfer *transfer,
++                         FpDevice       *device,
++                         gpointer        user_data,
++                         GError         *error)
++{
++  /* The shared short_is_error check does not reject a zero-byte OUT. */
++  if (!error && transfer->actual_length != transfer->length)
++    error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO, "Incomplete Clear Up Image request");
++  fpi_ssm_usb_transfer_cb (transfer, device, user_data, error);
++}
++
++static void
+ egismoc_cmd_run_state (FpiSsm   *ssm,
+                        FpDevice *device)
+ {
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+ 
+   g_autoptr(FpiUsbTransfer) transfer = NULL;
++  GCancellable *cancellable = self->cleanup_pending ? NULL : fpi_device_get_cancellable (device);
+ 
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+@@ -212,8 +227,8 @@
+           self->cmd_transfer->ssm = ssm;
+           fpi_usb_transfer_submit (g_steal_pointer (&self->cmd_transfer),
+                                    EGISMOC_USB_SEND_TIMEOUT,
+-                                   fpi_device_get_cancellable (device),
+-                                   fpi_ssm_usb_transfer_cb,
++                                   cancellable,
++                                   self->cleanup_pending ? egismoc_cleanup_sent_cb : fpi_ssm_usb_transfer_cb,
+                                    NULL);
+           break;
+         }
+@@ -228,7 +243,7 @@
+                                   EGISMOC_USB_IN_RECV_LENGTH);
+       fpi_usb_transfer_submit (g_steal_pointer (&transfer),
+                                EGISMOC_USB_RECV_TIMEOUT,
+-                               fpi_device_get_cancellable (device),
++                               cancellable,
+                                egismoc_cmd_receive_cb,
+                                fpi_ssm_get_data (ssm));
+       break;
+@@ -290,6 +305,16 @@
+   guint16 check_value;
+ 
+   fp_dbg ("Execute command and get response");
++
++  if (self->cleanup_failed)
++    {
++      if (cmd_destroy)
++        cmd_destroy (cmd);
++      if (callback)
++        callback (device, NULL, 0, fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                           "ET171 capture state is unknown after failed cleanup"));
++      return;
++    }
+ 
+   /*
+    * buffer_out should be a fully composed command (with prefix, check bytes, etc)
+@@ -1314,6 +1339,12 @@
+   fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
+ }
+ 
++/* Firmware 60.55 returns a SIGE header (selector 1, checksum, BE32 length 2)
++ * and only the APDU status 9000 for successful Clear Up Image. */
++static const guint8 et171_clear_image_ack[] = {
++  'S', 'I', 'G', 'E', 0x00, 0x00, 0x00, 0x01, 0xd5, 0x6d, 0x00, 0x00, 0x00, 0x02, 0x90, 0x00,
++};
++
+ static void
+ egismoc_identify_complete_cb (FpDevice *device,
+                               guchar   *buffer_in,
+@@ -1325,6 +1356,35 @@
+   FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
+   IdentifyPrint *identify_print = fpi_ssm_get_data (self->task_ssm);
+ 
++  if (self->cleanup_pending)
++    {
++      self->cleanup_pending = FALSE;
++      if (!error &&
++          (length_in != sizeof (et171_clear_image_ack) ||
++           memcmp (buffer_in, et171_clear_image_ack, sizeof (et171_clear_image_ack)) != 0))
++        error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO, "Invalid Clear Up Image response");
++
++      if (error)
++        {
++          /* An uncertain command/reply stream must not be reused. */
++          self->cleanup_failed = TRUE;
++          fp_warn ("ET171 Clear Up Image failed: %s", error->message);
++        }
++      /* The SSM is done before any externally visible completion; defer
++       * property notifications until the task return has been queued. */
++      FpiDeviceAction action = fpi_device_get_current_action (device);
++
++      fpi_ssm_next_state (self->task_ssm);
++      g_object_freeze_notify (G_OBJECT (device));
++      fpi_device_critical_leave (device);
++      if (action == FPI_DEVICE_ACTION_VERIFY)
++        fpi_device_verify_complete (device, error);
++      else
++        fpi_device_identify_complete (device, error);
++      g_object_thaw_notify (G_OBJECT (device));
++      return;
++    }
++
+   if (error)
+     {
+       fpi_ssm_mark_failed (self->task_ssm, error);
+@@ -1350,6 +1410,9 @@
+   IdentifyPrint *identify_print = fpi_ssm_get_data (self->task_ssm);
+   g_autofree guchar *nonce_buf = NULL;
+   g_autoptr(GBytes) nonce = NULL;
++  g_autoptr(FpPrint) scanned = NULL;
++  FpPrint *match = NULL;
++  FpiDeviceAction action = fpi_device_get_current_action (device);
+ 
+   g_return_if_fail (identify_print->id == NULL);
+   g_return_if_fail (identify_print->mac == NULL);
+@@ -1360,12 +1423,22 @@
+       return;
+     }
+ 
+-  /* Check that the read payload indicates "match" */
++  /* Check that the read payload indicates "match" and contains the
++   * complete authenticated payload before extracting it. */
+   if (egismoc_validate_response_suffix (buffer_in,
+                                         length_in,
+                                         rsp_identify_match_suffix,
+                                         rsp_identify_match_suffix_len))
+     {
++      if (length_in < EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE + SDCP_MAC_SIZE +
++          SDCP_ENROLLMENT_ID_SIZE + rsp_identify_match_suffix_len ||
++          memcmp (buffer_in, egismoc_read_prefix, egismoc_read_prefix_len) != 0)
++        {
++          identify_print->error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                           "Invalid Identify match response");
++          goto cleanup;
++        }
++
+       /*
+        * egismoc devices always use 00s for the identify nonce, so we should set
+        * it here instead of using the default randomly generated nonce
+@@ -1398,8 +1471,41 @@
+                                                    "Unrecognized response from device"));
+     }
+ 
++cleanup:
++  if (identify_print->id && identify_print->mac && !identify_print->error &&
++      !fpi_device_action_is_cancelled (device) && fpi_device_has_match_callback (device))
++    {
++      GUsbDevice *usb = fpi_device_get_usb_device (device);
++      gboolean removed = FALSE;
++
++      g_object_get (device, "removed", &removed, NULL);
++      if (!removed && usb && g_usb_device_get_vid (usb) == 0x1c7a &&
++          g_usb_device_get_pid (usb) == 0x05aa && g_usb_device_get_release (usb) == 0x6055)
++        {
++          /* Keep the action and final USB exchange owned by the driver even
++           * if reporting the authenticated match makes PAM disconnect. */
++          scanned = fpi_sdcp_device_identify_prepare_match (sdcp_device, identify_print->id,
++                                                            identify_print->mac, &match);
++          if (scanned)
++            {
++              fpi_device_critical_enter (device);
++              self->cleanup_pending = TRUE;
++            }
++        }
++    }
++
+   egismoc_exec_cmd (device, cmd_sensor_reset, cmd_sensor_reset_len,
+                     NULL, egismoc_identify_complete_cb);
++
++  if (scanned && self->cleanup_pending)
++    {
++      /* The command is in flight before reporting. A match callback may
++       * enter the main context, so don't touch driver state after it. */
++      if (action == FPI_DEVICE_ACTION_VERIFY)
++        fpi_device_verify_report (device, FPI_MATCH_SUCCESS, g_steal_pointer (&scanned), NULL);
++      else
++        fpi_device_identify_report (device, match, g_steal_pointer (&scanned), NULL);
++    }
+ }
+ 
+ static void
+@@ -1809,6 +1915,14 @@
+   FpDevice *device = FP_DEVICE (sdcp_device);
+   GError *error = NULL;
+ 
++  if (self->cleanup_failed)
++    {
++      fpi_sdcp_device_open_complete (sdcp_device,
++                                     fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                               "ET171 capture state is unknown after failed cleanup"));
++      return;
++    }
++
+   self->interrupt_cancellable = g_cancellable_new ();
+ 
+   if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
+@@ -1860,6 +1974,14 @@
+   egismoc_cancel (device);
+   g_cancellable_cancel (fpi_device_get_cancellable (device));
+   fpi_device_suspend_complete (device, NULL);
++}
++
++static gboolean
++egismoc_can_close_while_suspended (FpDevice *device)
++{
++  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
++
++  return !self->task_ssm && !self->cmd_ssm && !self->wait_finger_ssm;
+ }
+ 
+ static void
+@@ -1977,6 +2099,8 @@
+   dev_class->cancel = egismoc_cancel;
+   dev_class->suspend = egismoc_suspend;
+   dev_class->close = egismoc_close;
++  /* Close only releases the host USB interface once the task is idle. */
++  dev_class->can_close_while_suspended = egismoc_can_close_while_suspended;
+   dev_class->delete = egismoc_delete;
+   dev_class->clear_storage = egismoc_clear_storage;
+ 
+diff --git a/libfprint/fp-device-private.h b/libfprint/fp-device-private.h
+--- a/libfprint/fp-device-private.h
++++ b/libfprint/fp-device-private.h
+@@ -113,6 +113,7 @@
+ 
+ typedef struct
+ {
++  gatomicrefcount refs;
+   FpPrint       *enrolled_print;   /* verify */
+   GPtrArray     *gallery;   /* identify */
+ 
+@@ -126,6 +127,26 @@
+   GDestroyNotify match_destroy;
+ } FpMatchData;
+ 
++static inline void
++fpi_match_data_unref (FpMatchData *data)
++{
++  if (!g_atomic_ref_count_dec (&data->refs))
++    return;
++
++  g_clear_object (&data->print);
++  g_clear_object (&data->match);
++  g_clear_error (&data->error);
++
++  if (data->match_destroy)
++    data->match_destroy (data->match_data);
++  data->match_data = NULL;
++
++  g_clear_object (&data->enrolled_print);
++  g_clear_pointer (&data->gallery, g_ptr_array_unref);
++
++  g_free (data);
++}
++
+ 
+ void fpi_device_suspend (FpDevice *device);
+ void fpi_device_resume (FpDevice *device);
+diff --git a/libfprint/fp-device.c b/libfprint/fp-device.c
+--- a/libfprint/fp-device.c
++++ b/libfprint/fp-device.c
+@@ -919,7 +919,10 @@
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task ||
++      (priv->is_suspended &&
++       (!FP_DEVICE_GET_CLASS (device)->can_close_while_suspended ||
++        !FP_DEVICE_GET_CLASS (device)->can_close_while_suspended (device))))
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+@@ -972,8 +975,8 @@
+  * If an ongoing operation must be cancelled then it will complete with an error
+  * code of #FP_DEVICE_ERROR_BUSY before the suspend async routine finishes.
+  *
+- * Any operation started while the device is suspended will fail with
+- * #FP_DEVICE_ERROR_BUSY, this includes calls to open or close the device.
++ * Operations started while the device is suspended fail with
++ * #FP_DEVICE_ERROR_BUSY. Some drivers allow closing an idle device.
+  */
+ void
+ fp_device_suspend (FpDevice           *device,
+@@ -1034,7 +1037,8 @@
+  * @user_data: the data to pass to @callback
+  *
+  * Resume device after system suspend. Retrieve the result with
+- * fp_device_suspend_finish().
++ * fp_device_resume_finish(). If suspend is queued but has not reached the
++ * driver, resume withdraws it and the suspend task returns %G_IO_ERROR_CANCELLED.
+  *
+  * Note that it is not defined when any ongoing operation may return (success or
+  * error). You must be ready to handle this before, during or after the
+@@ -1050,6 +1054,19 @@
+   FpDevicePrivate *priv = fp_device_get_instance_private (device);
+ 
+   task = g_task_new (device, cancellable, callback, user_data);
++
++  if (priv->suspend_queued && priv->suspend_resume_task && !priv->is_suspended && !priv->is_removed)
++    {
++      g_autoptr(GTask) suspend = g_steal_pointer (&priv->suspend_resume_task);
++
++      /* logind can wake before a protected USB exchange lets us suspend.
++       * Nothing has reached the driver; withdraw the obsolete request. */
++      priv->suspend_queued = FALSE;
++      g_task_return_new_error (suspend, G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                               "Suspend superseded by resume");
++      g_task_return_boolean (task, TRUE);
++      return;
++    }
+ 
+   if (priv->suspend_resume_task || !priv->is_suspended)
+     {
+@@ -1229,23 +1246,6 @@
+   return g_task_propagate_pointer (G_TASK (result), error);
+ }
+ 
+-static void
+-match_data_free (FpMatchData *data)
+-{
+-  g_clear_object (&data->print);
+-  g_clear_object (&data->match);
+-  g_clear_error (&data->error);
+-
+-  if (data->match_destroy)
+-    data->match_destroy (data->match_data);
+-  data->match_data = NULL;
+-
+-  g_clear_object (&data->enrolled_print);
+-  g_clear_pointer (&data->gallery, g_ptr_array_unref);
+-
+-  g_free (data);
+-}
+-
+ /**
+  * fp_device_verify:
+  * @device: a #FpDevice
+@@ -1315,13 +1315,14 @@
+   setup_task_cancellable (device);
+ 
+   data = g_new0 (FpMatchData, 1);
++  g_atomic_ref_count_init (&data->refs);
+   data->enrolled_print = g_object_ref (enrolled_print);
+   data->match_cb = match_cb;
+   data->match_data = match_data;
+   data->match_destroy = match_destroy;
+ 
+   // Attach the match data as task data so that it is destroyed
+-  g_task_set_task_data (priv->current_task, data, (GDestroyNotify) match_data_free);
++  g_task_set_task_data (priv->current_task, data, (GDestroyNotify) fpi_match_data_unref);
+ 
+   cls->verify (device);
+ }
+@@ -1450,6 +1451,7 @@
+   setup_task_cancellable (device);
+ 
+   data = g_new0 (FpMatchData, 1);
++  g_atomic_ref_count_init (&data->refs);
+   /* We cannot store the gallery directly, because the ptr array may not own
+    * a reference to each print. Also, the caller could in principle modify the
+    * GPtrArray afterwards.
+@@ -1462,7 +1464,7 @@
+   data->match_destroy = match_destroy;
+ 
+   // Attach the match data as task data so that it is destroyed
+-  g_task_set_task_data (priv->current_task, data, (GDestroyNotify) match_data_free);
++  g_task_set_task_data (priv->current_task, data, (GDestroyNotify) fpi_match_data_unref);
+ 
+   cls->identify (device);
+ }
+diff --git a/libfprint/fpi-device.c b/libfprint/fpi-device.c
+--- a/libfprint/fpi-device.c
++++ b/libfprint/fpi-device.c
+@@ -629,6 +629,26 @@
+ }
+ 
+ /**
++ * fpi_device_has_match_callback:
++ * @device: The #FpDevice
++ *
++ * Returns: whether the current verify or identify caller receives match
++ *   reports before the action finishes.
++ */
++gboolean
++fpi_device_has_match_callback (FpDevice *device)
++{
++  FpDevicePrivate *priv = fp_device_get_instance_private (device);
++  FpMatchData *data;
++
++  g_return_val_if_fail (priv->current_action == FPI_DEVICE_ACTION_VERIFY ||
++                       priv->current_action == FPI_DEVICE_ACTION_IDENTIFY, FALSE);
++
++  data = g_task_get_task_data (priv->current_task);
++  return data->match_cb != NULL;
++}
++
++/**
+  * fpi_device_get_delete_data:
+  * @device: The #FpDevice
+  * @print: (out) (transfer none): The print to delete
+@@ -854,6 +874,14 @@
+ 
+   if (priv->suspend_queued)
+     {
++      /* The task return will suspend the idle device before notifying the
++       * client, rather than suspending an already finished action. */
++      if (priv->current_task_idle_return_source)
++        {
++          priv->critical_section_flush_source = NULL;
++          return G_SOURCE_REMOVE;
++        }
++
+       priv->suspend_queued = FALSE;
+       fpi_device_suspend (device);
+ 
+@@ -903,8 +931,8 @@
+   g_source_set_priority (priv->critical_section_flush_source, G_PRIORITY_HIGH);
+   g_source_set_callback (priv->critical_section_flush_source,
+                          (GSourceFunc) fpi_device_critical_section_flush_idle_cb,
+-                         device,
+-                         NULL);
++                         g_object_ref (device),
++                         g_object_unref);
+   g_source_set_name (priv->critical_section_flush_source,
+                      "Flush libfprint driver critical section");
+   g_source_attach (priv->critical_section_flush_source,
+@@ -971,6 +999,14 @@
+   g_clear_object (&priv->current_cancellable);
+   cancellation_reason = g_steal_pointer (&priv->current_cancellation_reason);
+ 
++  /* A suspend queued during the final critical section belongs to this
++   * action, not to work its completion callback might start. */
++  if (priv->suspend_queued && !priv->critical_section)
++    {
++      priv->suspend_queued = FALSE;
++      fpi_device_suspend (data->device);
++    }
++
+   fpi_device_update_temp (data->device, FALSE);
+ 
+   if (action == FPI_DEVICE_ACTION_OPEN &&
+@@ -1610,6 +1646,12 @@
+ fpi_device_suspend (FpDevice *device)
+ {
+   FpDevicePrivate *priv = fp_device_get_instance_private (device);
++
++  if (priv->current_task_idle_return_source)
++    {
++      priv->suspend_queued = TRUE;
++      return;
++    }
+ 
+   /* If the device is currently idle, just complete immediately.
+    * For long running tasks, call the driver handler right away, for short
+@@ -1683,10 +1725,20 @@
+         }
+       break;
+ 
++    case FPI_DEVICE_ACTION_CLOSE:
++      /* Drivers that can close while suspended must finish closing before
++       * the idle device can resume. */
++      g_assert (FP_DEVICE_GET_CLASS (device)->can_close_while_suspended);
++      g_signal_connect_object (priv->current_task,
++                               "notify::completed",
++                               G_CALLBACK (fpi_device_resume),
++                               device,
++                               G_CONNECT_SWAPPED);
++      break;
++
+     default:
+     case FPI_DEVICE_ACTION_PROBE:
+     case FPI_DEVICE_ACTION_OPEN:
+-    case FPI_DEVICE_ACTION_CLOSE:
+     case FPI_DEVICE_ACTION_DELETE:
+     case FPI_DEVICE_ACTION_LIST:
+     case FPI_DEVICE_ACTION_CLEAR_STORAGE:
+@@ -2012,7 +2064,14 @@
+     }
+ 
+   if (call_cb && data->match_cb)
+-    data->match_cb (device, data->match, data->print, data->match_data, data->error);
++    {
++      /* The callback can dispatch completion in a nested main loop. */
++      g_autoptr(FpDevice) hold = g_object_ref (device);
++
++      g_atomic_ref_count_inc (&data->refs);
++      data->match_cb (device, data->match, data->print, data->match_data, data->error);
++      fpi_match_data_unref (data);
++    }
+ }
+ 
+ /**
+@@ -2102,7 +2161,14 @@
+     }
+ 
+   if (call_cb && data->match_cb)
+-    data->match_cb (device, data->match, data->print, data->match_data, data->error);
++    {
++      /* The callback can dispatch completion in a nested main loop. */
++      g_autoptr(FpDevice) hold = g_object_ref (device);
++
++      g_atomic_ref_count_inc (&data->refs);
++      data->match_cb (device, data->match, data->print, data->match_data, data->error);
++      fpi_match_data_unref (data);
++    }
+ }
+ 
+ /**
+diff --git a/libfprint/fpi-device.h b/libfprint/fpi-device.h
+--- a/libfprint/fpi-device.h
++++ b/libfprint/fpi-device.h
+@@ -99,6 +99,8 @@
+  * @open: Open the device for further operations. Any of the normal actions are
+  *   guaranteed to only happen when the device is open (this includes delete).
+  * @close: Close the device again
++ * @can_close_while_suspended: Return whether the idle device has drained
++ *   all I/O and can close without sending commands to its hardware.
+  * @enroll: Start an enroll operation
+  * @verify: Start a verify operation
+  * @identify: Start an identify operation
+@@ -173,6 +175,8 @@
+   void (*cancel)   (FpDevice *device);
+   void (*suspend)  (FpDevice *device);
+   void (*resume)   (FpDevice *device);
++
++  gboolean (*can_close_while_suspended) (FpDevice *device);
+ };
+ 
+ void fpi_device_class_auto_initialize_features (FpDeviceClass *device_class);
+@@ -226,6 +230,7 @@
+ 
+ FpiDeviceAction fpi_device_get_current_action (FpDevice *device);
+ gboolean fpi_device_action_is_cancelled (FpDevice *device);
++gboolean fpi_device_has_match_callback (FpDevice *device);
+ 
+ GError * fpi_device_retry_new (FpDeviceRetry error);
+ GError * fpi_device_error_new (FpDeviceError error);
+diff --git a/libfprint/fpi-sdcp-device.c b/libfprint/fpi-sdcp-device.c
+--- a/libfprint/fpi-sdcp-device.c
++++ b/libfprint/fpi-sdcp-device.c
+@@ -805,6 +805,94 @@
+     fpi_device_identify_report (FP_DEVICE (self), NULL, NULL, error);
+ }
+ 
++static FpPrint *
++sdcp_identify_validate (FpSdcpDevice *self,
++                        GBytes       *id,
++                        GBytes       *mac,
++                        FpPrint     **match,
++                        GError      **error)
++{
++  FpSdcpDevicePrivate *priv = fp_sdcp_device_get_instance_private (self);
++  FpDevice *device = FP_DEVICE (self);
++  FpiDeviceAction action = fpi_device_get_current_action (device);
++  g_autoptr(GBytes) application_secret = NULL;
++  FpPrint *identified;
++
++  *match = NULL;
++  fpi_sdcp_device_get_application_secret (self, &application_secret);
++  if (!fpi_sdcp_verify_identify (application_secret, priv->identify_nonce, id, mac, error))
++    return NULL;
++
++  identified = fp_print_new (device);
++  fpi_print_set_type (identified, FPI_PRINT_SDCP);
++  fpi_print_set_device_stored (identified, TRUE);
++  fpi_sdcp_device_set_print_id (identified, id);
++
++  if (action == FPI_DEVICE_ACTION_VERIFY)
++    {
++      FpPrint *expected;
++
++      fpi_device_get_verify_data (device, &expected);
++      if (fp_print_equal (expected, identified))
++        *match = expected;
++    }
++  else
++    {
++      GPtrArray *gallery;
++
++      fpi_device_get_identify_data (device, &gallery);
++      for (guint i = 0; i < gallery->len; i++)
++        if (fp_print_equal (g_ptr_array_index (gallery, i), identified))
++          {
++            *match = g_ptr_array_index (gallery, i);
++            break;
++          }
++    }
++
++  return identified;
++}
++
++/**
++ * fpi_sdcp_device_identify_prepare_match:
++ * @self: an SDCP device
++ * @id: the reported ID
++ * @mac: the reported MAC
++ * @match: (out) (transfer none): the print from the action's gallery or verify data
++ *
++ * Authenticate the scanned print and check that it belongs to this action's
++ * gallery. On success the nonce is consumed, but no result is published yet.
++ * On failure the driver must use the normal completion path.
++ *
++ * Returns: (transfer floating) (nullable): the authenticated scanned print
++ */
++FpPrint *
++fpi_sdcp_device_identify_prepare_match (FpSdcpDevice *self,
++                                        GBytes       *id,
++                                        GBytes       *mac,
++                                        FpPrint     **match)
++{
++  FpSdcpDevicePrivate *priv = fp_sdcp_device_get_instance_private (self);
++  FpDevice *device = FP_DEVICE (self);
++  FpiDeviceAction action = fpi_device_get_current_action (device);
++  g_autoptr(GError) error = NULL;
++  g_autoptr(FpPrint) identified = NULL;
++
++  g_return_val_if_fail (action == FPI_DEVICE_ACTION_IDENTIFY || action == FPI_DEVICE_ACTION_VERIFY, NULL);
++
++  *match = NULL;
++  if (!priv->identify_nonce || !id || !mac ||
++      g_bytes_get_size (id) != SDCP_ENROLLMENT_ID_SIZE ||
++      g_bytes_get_size (mac) != SDCP_MAC_SIZE)
++    return NULL;
++
++  identified = sdcp_identify_validate (self, id, mac, match, &error);
++  if (!identified || !*match || fpi_device_action_is_cancelled (device))
++    return NULL;
++
++  g_clear_pointer (&priv->identify_nonce, g_bytes_unref);
++  return g_steal_pointer (&identified);
++}
++
+ /**
+  * fpi_sdcp_device_identify_complete:
+  * @self: a #FpSdcpDevice fingerprint device
+@@ -823,9 +911,9 @@
+ {
+   FpSdcpDevicePrivate *priv = fp_sdcp_device_get_instance_private (self);
+ 
+-  g_autoptr(GBytes) application_secret = NULL;
+-  FpPrint *identified_print;
+   FpiDeviceAction action;
++  FpPrint *identified;
++  FpPrint *match;
+ 
+   g_return_if_fail (FP_IS_SDCP_DEVICE (self));
+   action = fpi_device_get_current_action (FP_DEVICE (self));
+@@ -858,68 +946,22 @@
+       return;
+     }
+ 
+-  fpi_sdcp_device_get_application_secret (self, &application_secret);
+-
+-  if (!fpi_sdcp_verify_identify (application_secret, priv->identify_nonce, id, mac, &error))
+-    {
+-      g_clear_pointer (&priv->identify_nonce, g_bytes_unref);
++  identified = sdcp_identify_validate (self, id, mac, &match, &error);
++  g_clear_pointer (&priv->identify_nonce, g_bytes_unref);
++  if (!identified)
++    {
+       fpi_device_action_error (FP_DEVICE (self), error);
+       return;
+     }
+ 
+-  /* Clear no longer needed private data */
+-  g_clear_pointer (&priv->identify_nonce, g_bytes_unref);
+-
+-  /* Create a new print */
+-  identified_print = fp_print_new (FP_DEVICE (self));
+-
+-  fpi_print_set_type (identified_print, FPI_PRINT_SDCP);
+-
+-  /*
+-   * The device identified against one of its stored templates, so the
+-   * resulting print is by definition stored on the device.
+-   */
+-  fpi_print_set_device_stored (identified_print, TRUE);
+-
+-  /* Attach the ID to the print */
+-  fpi_sdcp_device_set_print_id (identified_print, id);
+-
+-
+-  /* The surrounding API expects a match/no-match against a given set. */
+   if (action == FPI_DEVICE_ACTION_VERIFY)
+     {
+-      FpPrint *print;
+-
+-      fpi_device_get_verify_data (FP_DEVICE (self), &print);
+-
+-      if (fp_print_equal (print, identified_print))
+-        fpi_device_verify_report (FP_DEVICE (self), FPI_MATCH_SUCCESS, identified_print, NULL);
+-      else
+-        fpi_device_verify_report (FP_DEVICE (self), FPI_MATCH_FAIL, identified_print, NULL);
+-
++      fpi_device_verify_report (FP_DEVICE (self), match ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL, identified, NULL);
+       fpi_device_verify_complete (FP_DEVICE (self), NULL);
+     }
+   else
+     {
+-      GPtrArray *prints;
+-      gint i;
+-
+-      fpi_device_get_identify_data (FP_DEVICE (self), &prints);
+-
+-      for (i = 0; i < prints->len; i++)
+-        {
+-          FpPrint *print = g_ptr_array_index (prints, i);
+-
+-          if (fp_print_equal (print, identified_print))
+-            {
+-              fpi_device_identify_report (FP_DEVICE (self), print, identified_print, NULL);
+-              fpi_device_identify_complete (FP_DEVICE (self), NULL);
+-              return;
+-            }
+-        }
+-
+-      /* Print wasn't in database. */
+-      fpi_device_identify_report (FP_DEVICE (self), NULL, identified_print, NULL);
++      fpi_device_identify_report (FP_DEVICE (self), match, identified, NULL);
+       fpi_device_identify_complete (FP_DEVICE (self), NULL);
+     }
+ }
+diff --git a/libfprint/fpi-sdcp-device.h b/libfprint/fpi-sdcp-device.h
+--- a/libfprint/fpi-sdcp-device.h
++++ b/libfprint/fpi-sdcp-device.h
+@@ -174,6 +174,10 @@
+                                         GBytes       *nonce);
+ void fpi_sdcp_device_identify_retry (FpSdcpDevice *self,
+                                      GError       *error);
++FpPrint *fpi_sdcp_device_identify_prepare_match (FpSdcpDevice *self,
++                                                 GBytes       *id,
++                                                 GBytes       *mac,
++                                                 FpPrint     **match);
+ void fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+                                         GBytes       *id,
+                                         GBytes       *mac,
+diff --git a/tests/meson.build b/tests/meson.build
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -272,6 +272,10 @@
+     ]
+ endif
+ 
++if 'egismoc' in drivers
++    unit_tests += ['egismoc-async-cleanup']
++endif
++
+ test_utils = static_library('fprint-test-utils',
+     sources: test_util_sources,
+     dependencies: libfprint_private_dep,
+diff --git a/tests/test-egismoc-async-cleanup.c b/tests/test-egismoc-async-cleanup.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test-egismoc-async-cleanup.c
+@@ -0,0 +1,753 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++
++#include "drivers_api.h"
++
++static GUsbDevice *test_get_usb_device (FpDevice *device);
++static guint16 test_get_vid (GUsbDevice *usb);
++static guint16 test_get_pid (GUsbDevice *usb);
++static guint16 test_get_release (GUsbDevice *usb);
++static gboolean test_usb_reset (GUsbDevice *usb, GError **error);
++static gboolean test_release_interface (GUsbDevice *usb, gint interface,
++                                        GUsbDeviceClaimInterfaceFlags flags, GError **error);
++static void test_submit (FpiUsbTransfer *transfer, guint timeout_ms, GCancellable *cancellable,
++                         FpiUsbTransferCallback callback, gpointer user_data);
++
++/* Compile the real driver with a scripted USB boundary, as in the phase test.
++ * All FpDevice/SDCP methods, including report, finish and cancel, are real. */
++#define fpi_device_get_usb_device test_get_usb_device
++#define g_usb_device_get_vid test_get_vid
++#define g_usb_device_get_pid test_get_pid
++#define g_usb_device_get_release test_get_release
++#define g_usb_device_reset test_usb_reset
++#define g_usb_device_release_interface test_release_interface
++#define fpi_usb_transfer_submit test_submit
++#include "drivers/egismoc/egismoc.c"
++#undef fpi_usb_transfer_submit
++#undef g_usb_device_release_interface
++#undef g_usb_device_reset
++#undef g_usb_device_get_release
++#undef g_usb_device_get_pid
++#undef g_usb_device_get_vid
++#undef fpi_device_get_usb_device
++
++static const guint8 app_secret[SDCP_APPLICATION_SECRET_SIZE] = { 0x29, 0xcd, 0x53 };
++static const guint8 enrolled_id[SDCP_ENROLLMENT_ID_SIZE] = { 0x12, 0x34, 0x56 };
++static const guint8 successful_reply[] = { 'S', 'I', 'G', 'E', 0, 0, 0, 1, 0x90, 0x00 };
++/* Fixture derived independently from the 60.55 firmware response constructor. */
++static const guint8 clear_reply[] = {
++  0x53, 0x49, 0x47, 0x45, 0, 0, 0, 1, 0xd5, 0x6d, 0, 0, 0, 2, 0x90, 0,
++};
++
++typedef enum
++{
++  IDENTIFY_MATCH,
++  VERIFY_MATCH,
++  OTHER_RELEASE,
++  OTHER_PRODUCT,
++  NO_MATCH_CALLBACK,
++  WRONG_MAC,
++  WRONG_ID,
++  NO_MATCH,
++  SHORT_MATCH,
++  BAD_MATCH_PREFIX,
++  CANCEL_DURING_REPORT,
++  SUSPEND_AND_CANCEL_DURING_REPORT,
++  SUSPEND_ON_FINGER_STATUS,
++  WAKE_DURING_CLEAR,
++  REMOVED_DURING_CLEAR,
++  FINISH_INSIDE_MATCH_CALLBACK,
++  CLEAR_BAD_STATUS,
++  CLEAR_TRUNCATED,
++  CLEAR_BAD_CHECKSUM,
++  CLEAR_OTHER_REPLY,
++  CLEAR_TIMEOUT,
++  CLEAR_ZERO_OUT,
++  CLEAR_PARTIAL_OUT,
++} CleanupCase;
++
++typedef struct
++{
++  FpDevice       *device;
++  GUsbDevice     *usb;
++  FpPrint        *print;
++  GPtrArray      *gallery;
++  GCancellable   *cancellable;
++  FpiUsbTransfer *transfer;
++  GCancellable   *transfer_cancellable;
++  guint           match_calls;
++  guint           removed_signals;
++  gboolean        check_early;
++  gboolean        opened_once;
++  gboolean        clear_reply_delivered;
++  gboolean        match_data_destroyed;
++  GAsyncResult   *result;
++  GAsyncResult   *suspend_result;
++  GAsyncResult   *resume_result;
++  CleanupCase     scenario;
++} CleanupTest;
++
++static CleanupTest *
++get_test (gpointer object)
++{
++  return g_object_get_data (G_OBJECT (object), "cleanup-test");
++}
++
++static GUsbDevice *
++test_get_usb_device (FpDevice *device)
++{
++  return get_test (device)->usb;
++}
++
++static guint16
++test_get_vid (GUsbDevice *usb)
++{
++  return 0x1c7a;
++}
++
++static guint16
++test_get_pid (GUsbDevice *usb)
++{
++  return get_test (usb)->scenario == OTHER_PRODUCT ? 0x05a5 : 0x05aa;
++}
++
++static guint16
++test_get_release (GUsbDevice *usb)
++{
++  return get_test (usb)->scenario == OTHER_RELEASE ? 0x6050 : 0x6055;
++}
++
++static gboolean
++test_usb_reset (GUsbDevice *usb, GError **error)
++{
++  g_assert_not_reached (); /* Reopen must be rejected before touching USB. */
++}
++
++static gboolean
++test_release_interface (GUsbDevice *usb, gint interface,
++                        GUsbDeviceClaimInterfaceFlags flags, GError **error)
++{
++  g_assert_cmpint (interface, ==, 0);
++  return TRUE;
++}
++
++static void
++test_open (FpDevice *device)
++{
++  CleanupTest *test = get_test (device);
++  FpiDeviceEgisMoc *egis = FPI_DEVICE_EGISMOC (device);
++
++  if (test->opened_once)
++    {
++      egismoc_open (FP_SDCP_DEVICE (device));
++      return;
++    }
++
++  /* Start with an already established synthetic SDCP session. */
++  test->opened_once = TRUE;
++  egis->interrupt_cancellable = g_cancellable_new ();
++  fpi_device_open_complete (device, NULL);
++}
++
++static void
++test_submit (FpiUsbTransfer *transfer, guint timeout_ms, GCancellable *cancellable,
++             FpiUsbTransferCallback callback, gpointer user_data)
++{
++  CleanupTest *test = get_test (transfer->device);
++
++  g_assert_null (test->transfer);
++  g_assert_null (test->transfer_cancellable);
++  g_assert_cmpuint (timeout_ms, >, 0);
++  transfer->callback = callback;
++  transfer->user_data = user_data;
++  test->transfer = transfer;
++  if (cancellable)
++    test->transfer_cancellable = g_object_ref (cancellable);
++}
++
++static void
++complete_transfer (CleanupTest *test, guint8 endpoint, const guint8 *response,
++                   gsize size, GError *error)
++{
++  g_autoptr(FpiUsbTransfer) transfer = g_steal_pointer (&test->transfer);
++  FpiUsbTransferCallback callback;
++
++  g_assert_nonnull (transfer);
++  g_assert_cmphex (transfer->endpoint, ==, endpoint);
++  g_assert_cmpuint (size, <=, transfer->length);
++  if (size)
++    memcpy (transfer->buffer, response, size);
++  transfer->actual_length = endpoint == EGISMOC_EP_CMD_OUT ? transfer->length : (gssize) size;
++  if (error)
++    transfer->actual_length = -1;
++  else if (endpoint == EGISMOC_EP_CMD_OUT && test->match_calls && test->scenario >= CLEAR_ZERO_OUT)
++    transfer->actual_length = test->scenario == CLEAR_ZERO_OUT ? 0 : transfer->length - 1;
++  g_clear_object (&test->transfer_cancellable);
++  callback = transfer->callback;
++  transfer->callback = NULL;
++  callback (transfer, transfer->device, transfer->user_data, error);
++}
++
++static void
++assert_command (CleanupTest *test, const guint8 *payload, gsize size)
++{
++  FpiUsbTransfer *transfer = test->transfer;
++  const gsize header = egismoc_write_prefix_len + EGISMOC_CHECK_BYTES_LENGTH;
++
++  g_assert_nonnull (transfer);
++  g_assert_cmphex (transfer->endpoint, ==, EGISMOC_EP_CMD_OUT);
++  g_assert_cmpuint (transfer->length, ==, header + size);
++  g_assert_cmpmem (transfer->buffer, egismoc_write_prefix_len,
++                   egismoc_write_prefix, egismoc_write_prefix_len);
++  g_assert_cmpmem (transfer->buffer + header, size, payload, size);
++}
++
++static void
++exchange (CleanupTest *test, const guint8 *payload, gsize payload_size,
++          const guint8 *response, gsize size)
++{
++  assert_command (test, payload, payload_size);
++  complete_transfer (test, EGISMOC_EP_CMD_OUT, NULL, 0, NULL);
++  complete_transfer (test, EGISMOC_EP_CMD_IN, response, size, NULL);
++}
++
++static void
++drain_main_context (void)
++{
++  while (g_main_context_iteration (NULL, FALSE))
++    continue;
++}
++
++static void
++store_result (GObject *object, GAsyncResult *result, gpointer user_data)
++{
++  GAsyncResult **slot = user_data;
++
++  g_assert_null (*slot);
++  *slot = g_object_ref (result);
++}
++
++static void
++match_data_destroy (gpointer user_data)
++{
++  CleanupTest *test = user_data;
++
++  g_assert_false (test->match_data_destroyed);
++  test->match_data_destroyed = TRUE;
++}
++
++static void
++match_report (FpDevice *device, FpPrint *match, FpPrint *print,
++              gpointer user_data, GError *error)
++{
++  CleanupTest *test = user_data;
++  gboolean no_match = test->scenario == WRONG_ID || test->scenario == NO_MATCH;
++
++  g_assert_no_error (error);
++  g_assert_null (test->result);
++  g_assert_cmpuint (++test->match_calls, ==, 1);
++  g_assert_true (match == (no_match ? NULL : test->print));
++  if (test->scenario == NO_MATCH)
++    g_assert_null (print);
++  else
++    {
++      g_assert_nonnull (print);
++      g_assert_cmpint (fp_print_equal (print, test->print), ==, !no_match);
++    }
++
++  g_assert_cmpint (test->clear_reply_delivered, ==, !test->check_early);
++  if (!test->check_early)
++    return;
++
++  g_assert_nonnull (test->transfer);
++  g_assert_null (test->transfer_cancellable);
++  if (test->scenario == FINISH_INSIDE_MATCH_CALLBACK)
++    {
++      gpointer live_print = print;
++      gpointer live_device = device;
++      g_autoptr(GError) finish_error = NULL;
++
++      g_object_add_weak_pointer (G_OBJECT (print), &live_print);
++      g_object_add_weak_pointer (G_OBJECT (device), &live_device);
++      test->clear_reply_delivered = TRUE;
++      complete_transfer (test, EGISMOC_EP_CMD_OUT, NULL, 0, NULL);
++      complete_transfer (test, EGISMOC_EP_CMD_IN, clear_reply, sizeof (clear_reply), NULL);
++      drain_main_context ();
++      g_assert_nonnull (test->result);
++      g_assert_true (fp_device_identify_finish (device, test->result, NULL, NULL, &finish_error));
++      g_assert_no_error (finish_error);
++      g_clear_object (&test->result);
++      g_assert_true (fp_device_close_sync (device, NULL, &finish_error));
++      g_assert_no_error (finish_error);
++      g_clear_object (&test->device);
++      drain_main_context ();
++      g_assert_false (test->match_data_destroyed);
++      g_assert_true (live_print == print);
++      g_assert_true (live_device == device);
++      g_assert_true (fp_print_equal (print, match));
++      test->device = g_object_ref (device);
++      g_object_remove_weak_pointer (G_OBJECT (device), &live_device);
++      g_object_remove_weak_pointer (G_OBJECT (print), &live_print);
++    }
++  if (test->scenario == SUSPEND_AND_CANCEL_DURING_REPORT)
++    fp_device_suspend (device, NULL, store_result, &test->suspend_result);
++  if (test->scenario == CANCEL_DURING_REPORT || test->scenario == SUSPEND_AND_CANCEL_DURING_REPORT)
++    {
++      g_autoptr(GError) close_error = NULL;
++
++      /* PAM can disconnect while the report callback is still on the stack;
++       * a caller driving a nested main loop must not release the USB session. */
++      g_cancellable_cancel (test->cancellable);
++      g_assert_false (fp_device_close_sync (device, NULL, &close_error));
++      g_assert_error (close_error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++      g_assert_null (test->result);
++      g_assert_null (test->suspend_result);
++      g_assert_nonnull (test->transfer);
++    }
++}
++
++static void
++finger_status_changed (FpDevice *device, GParamSpec *pspec, gpointer user_data)
++{
++  CleanupTest *test = user_data;
++
++  if (fp_device_get_finger_status (device) == FP_FINGER_STATUS_NONE && test->clear_reply_delivered)
++    {
++      g_assert_cmpint (fpi_device_get_current_action (device), ==, FPI_DEVICE_ACTION_IDENTIFY);
++      fp_device_suspend (device, NULL, store_result, &test->suspend_result);
++      /* Exercise the direct suspend dispatcher before task return. */
++      drain_main_context ();
++    }
++}
++
++static void
++removed (FpDevice *device, gpointer user_data)
++{
++  CleanupTest *test = user_data;
++
++  g_assert_cmpuint (++test->removed_signals, ==, 1);
++}
++
++static void
++start_identify (CleanupTest *test)
++{
++  guint8 list_reply[EGISMOC_LIST_RESPONSE_PREFIX_SIZE + SDCP_ENROLLMENT_ID_SIZE + 2] = { 0 };
++  static const guint8 finger_reply[] = { 'S', 'I', 'G', 'E', 0, 0, 0, 1, 0x90, 0x00, 0x90, 0x00 };
++  const gsize header = egismoc_write_prefix_len + EGISMOC_CHECK_BYTES_LENGTH;
++
++  if (test->scenario == VERIFY_MATCH)
++    fp_device_verify (test->device, test->print, test->cancellable, match_report, test, NULL,
++                      store_result, &test->result);
++  else
++    fp_device_identify (test->device, test->gallery, test->cancellable,
++                        test->scenario == NO_MATCH_CALLBACK ? NULL : match_report, test,
++                        test->scenario == FINISH_INSIDE_MATCH_CALLBACK ? match_data_destroy : NULL,
++                        store_result, &test->result);
++
++  memcpy (list_reply, successful_reply, sizeof (successful_reply) - 2);
++  memcpy (list_reply + EGISMOC_LIST_RESPONSE_PREFIX_SIZE, enrolled_id, sizeof (enrolled_id));
++  list_reply[sizeof (list_reply) - 2] = 0x90;
++  exchange (test, cmd_list, cmd_list_len, list_reply, sizeof (list_reply));
++  exchange (test, cmd_sensor_reset, cmd_sensor_reset_len, successful_reply, sizeof (successful_reply));
++  exchange (test, cmd_sensor_identify, cmd_sensor_identify_len, successful_reply, sizeof (successful_reply));
++  complete_transfer (test, EGISMOC_EP_CMD_INTERRUPT_IN, finger_reply, sizeof (finger_reply), NULL);
++  exchange (test, cmd_sensor_check, cmd_sensor_check_len, successful_reply, sizeof (successful_reply));
++
++  g_assert_nonnull (test->transfer);
++  g_assert_cmpuint (test->transfer->length, >, header + sizeof (enrolled_id) + cmd_check_suffix_len);
++  g_assert_cmpmem (test->transfer->buffer + test->transfer->length - cmd_check_suffix_len - sizeof (enrolled_id),
++                   sizeof (enrolled_id), enrolled_id, sizeof (enrolled_id));
++  complete_transfer (test, EGISMOC_EP_CMD_OUT, NULL, 0, NULL);
++  g_assert_cmpuint (test->match_calls, ==, 0);
++}
++
++static void
++send_identity_reply (CleanupTest *test)
++{
++  guint8 reply[EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE + SDCP_MAC_SIZE + SDCP_ENROLLMENT_ID_SIZE + 2] = { 0 };
++  static const guint8 nonce[SDCP_NONCE_SIZE] = { 0 };
++  g_autoptr(GHmac) hmac = g_hmac_new (G_CHECKSUM_SHA256, app_secret, sizeof (app_secret));
++  gsize size = sizeof (reply), mac_size = SDCP_MAC_SIZE;
++  guint8 *mac = reply + EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE;
++  guint8 *id = mac + SDCP_MAC_SIZE;
++
++  memcpy (reply, successful_reply, sizeof (successful_reply) - 2);
++  memcpy (id, enrolled_id, sizeof (enrolled_id));
++  if (test->scenario == WRONG_ID)
++    id[0] ^= 0x80;
++  /* Encode a device response, independently of the host OpenSSL validator. */
++  g_hmac_update (hmac, (const guchar *) "identify", sizeof ("identify"));
++  g_hmac_update (hmac, nonce, sizeof (nonce));
++  g_hmac_update (hmac, id, sizeof (enrolled_id));
++  g_hmac_get_digest (hmac, mac, &mac_size);
++  g_assert_cmpuint (mac_size, ==, SDCP_MAC_SIZE);
++  if (test->scenario == WRONG_MAC)
++    mac[0] ^= 0x80;
++  if (test->scenario == BAD_MATCH_PREFIX)
++    reply[0] ^= 0x80;
++  if (test->scenario == SHORT_MATCH || test->scenario == NO_MATCH)
++    size = sizeof (successful_reply);
++  reply[size - 2] = 0x90;
++  reply[size - 1] = test->scenario == NO_MATCH ? 0x04 : 0x00;
++  complete_transfer (test, EGISMOC_EP_CMD_IN, reply, size, NULL);
++}
++
++static void
++assert_identify_error (CleanupTest *test, FpDeviceError code)
++{
++  FpiUsbTransfer *pending = test->transfer;
++  g_autoptr(GAsyncResult) result = NULL;
++  g_autoptr(GError) error = NULL;
++
++  fp_device_identify (test->device, test->gallery, NULL, NULL, NULL, NULL,
++                      store_result, &result);
++  drain_main_context ();
++  g_assert_true (test->transfer == pending);
++  g_assert_nonnull (result);
++  g_assert_false (fp_device_identify_finish (test->device, result, NULL, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, code);
++}
++
++static void
++start_clear (CleanupTest *test)
++{
++  GCancellable *expected = test->check_early ? NULL : fpi_device_get_cancellable (test->device);
++  g_autoptr(GError) error = NULL;
++
++  /* Clear Up Image: assert the wire bytes instead of comparing to the symbol
++   * used by the implementation. */
++  static const guint8 clear_image[] = { 0, 0, 0, 4, 0x50, 0x1a, 0, 0 };
++  assert_command (test, clear_image, sizeof (clear_image));
++  g_assert_cmpuint (test->match_calls, ==, test->check_early);
++  g_assert_true (test->transfer_cancellable == expected);
++
++  assert_identify_error (test, FP_DEVICE_ERROR_BUSY);
++  g_assert_false (fp_device_close_sync (test->device, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++  g_assert_null (test->result);
++
++  if (test->scenario >= CLEAR_ZERO_OUT)
++    {
++      g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*Incomplete Clear Up Image request*");
++      complete_transfer (test, EGISMOC_EP_CMD_OUT, NULL, 0, NULL);
++      g_test_assert_expected_messages ();
++      drain_main_context ();
++      g_assert_null (test->transfer); /* No reply can acknowledge an incomplete request. */
++      g_assert_nonnull (test->result);
++      return;
++    }
++
++  complete_transfer (test, EGISMOC_EP_CMD_OUT, NULL, 0, NULL);
++  g_assert_nonnull (test->transfer);
++  g_assert_true (test->transfer_cancellable == expected);
++  drain_main_context ();
++  g_assert_cmpuint (test->match_calls, ==, test->check_early);
++  g_assert_null (test->result);
++  g_assert_null (test->suspend_result);
++  if (test->scenario == WAKE_DURING_CLEAR)
++    {
++      fp_device_suspend (test->device, NULL, store_result, &test->suspend_result);
++      drain_main_context ();
++      g_assert_null (test->suspend_result);
++      fp_device_resume (test->device, NULL, store_result, &test->resume_result);
++    }
++}
++
++static void
++finish_clear (CleanupTest *test)
++{
++  guint8 reply[sizeof (clear_reply) + 2] = { 0 };
++  gsize len = sizeof (clear_reply);
++  GError *error = NULL;
++
++  memcpy (reply, clear_reply, len);
++  if (test->scenario == REMOVED_DURING_CLEAR)
++    {
++      gboolean is_removed = FALSE;
++
++      fpi_device_remove (test->device);
++      drain_main_context ();
++      g_object_get (test->device, "removed", &is_removed, NULL);
++      g_assert_true (is_removed);
++      g_assert_cmpuint (test->removed_signals, ==, 0);
++      g_assert_null (test->result);
++      error = g_error_new_literal (G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE, "Unplugged");
++    }
++  else if (test->scenario == CLEAR_TIMEOUT)
++    error = g_error_new_literal (G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT, "Synthetic timeout");
++  else if (test->scenario == CLEAR_BAD_STATUS)
++    {
++      reply[8] = 0xf6; /* Valid folded checksum for status 6f00. */
++      reply[len - 2] = 0x6f;
++    }
++  else if (test->scenario == CLEAR_TRUNCATED)
++    {
++      /* Legacy magic + status but missing the six-byte header tail. */
++      len = sizeof (successful_reply);
++      memcpy (reply, successful_reply, len);
++    }
++  else if (test->scenario == CLEAR_BAD_CHECKSUM)
++    reply[8] ^= 1;
++  else if (test->scenario == CLEAR_OTHER_REPLY)
++    {
++      /* Valid envelope with an extra data word and a success status. */
++      len = sizeof (reply);
++      reply[9] = 0x6b;
++      reply[13] = 4;
++      reply[14] = 0;
++      reply[len - 2] = 0x90;
++    }
++
++  if (error || test->scenario >= CLEAR_BAD_STATUS)
++    g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, "*Clear Up Image failed*");
++  test->clear_reply_delivered = TRUE;
++  complete_transfer (test, EGISMOC_EP_CMD_IN, reply, len, error);
++  g_test_assert_expected_messages ();
++  drain_main_context ();
++  g_assert_nonnull (test->result);
++  g_assert_null (test->transfer);
++  g_assert_cmpint (fpi_device_get_current_action (test->device), ==, FPI_DEVICE_ACTION_NONE);
++}
++
++static void
++check_result (CleanupTest *test)
++{
++  g_autoptr(FpPrint) match = NULL;
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++  gboolean ok, matched = FALSE;
++
++  if (test->scenario == VERIFY_MATCH)
++    ok = fp_device_verify_finish (test->device, test->result, &matched, &print, &error);
++  else
++    {
++      ok = fp_device_identify_finish (test->device, test->result, &match, &print, &error);
++      matched = match != NULL;
++      if (matched)
++        g_assert_true (match == test->print);
++    }
++
++  switch (test->scenario)
++    {
++    case WRONG_MAC:
++      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_UNTRUSTED);
++      break;
++    case SHORT_MATCH:
++    case BAD_MATCH_PREFIX:
++    case CLEAR_BAD_STATUS:
++    case CLEAR_TRUNCATED:
++    case CLEAR_BAD_CHECKSUM:
++    case CLEAR_OTHER_REPLY:
++    case CLEAR_ZERO_OUT:
++    case CLEAR_PARTIAL_OUT:
++      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++      break;
++    case CLEAR_TIMEOUT:
++      g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT);
++      break;
++    case FINISH_INSIDE_MATCH_CALLBACK:
++      g_assert_not_reached (); /* Consumed inside match_report. */
++      break;
++    case REMOVED_DURING_CLEAR:
++      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
++      g_assert_cmpuint (test->removed_signals, ==, 1);
++      break;
++    case CANCEL_DURING_REPORT:
++    case SUSPEND_AND_CANCEL_DURING_REPORT:
++      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++      break;
++    case SUSPEND_ON_FINGER_STATUS:
++    case WAKE_DURING_CLEAR:
++    case IDENTIFY_MATCH:
++    case VERIFY_MATCH:
++    case OTHER_RELEASE:
++    case OTHER_PRODUCT:
++    case NO_MATCH_CALLBACK:
++    case WRONG_ID:
++    case NO_MATCH:
++      g_assert_no_error (error);
++      g_assert_cmpint (matched, ==, test->scenario != WRONG_ID && test->scenario != NO_MATCH);
++      break;
++    }
++  g_assert_cmpint (ok, ==, error == NULL);
++  g_assert_cmpuint (test->match_calls, ==,
++                    test->scenario != WRONG_MAC && test->scenario != SHORT_MATCH &&
++                    test->scenario != BAD_MATCH_PREFIX && test->scenario != NO_MATCH_CALLBACK);
++}
++
++static void
++test_cleanup (gconstpointer data)
++{
++  g_autoptr(GBytes) secret = g_bytes_new_static (app_secret, sizeof (app_secret));
++  g_autoptr(GBytes) id = g_bytes_new_static (enrolled_id, sizeof (enrolled_id));
++  g_autoptr(GError) error = NULL;
++  CleanupTest test = { .scenario = GPOINTER_TO_INT (data) };
++  gboolean failed_cleanup = test.scenario >= CLEAR_BAD_STATUS;
++
++  test.check_early = test.scenario == IDENTIFY_MATCH || test.scenario == VERIFY_MATCH ||
++                     test.scenario >= CANCEL_DURING_REPORT;
++  test.device = g_object_new (fpi_device_egismoc_get_type (), "sdcp-data", secret,
++                             "fpi-driver-data", (guint64) EGISMOC_DRIVER_CHECK_PREFIX_TYPE2, NULL);
++  test.usb = g_object_new (G_USB_TYPE_DEVICE, NULL);
++  test.cancellable = g_cancellable_new ();
++  g_object_set_data (G_OBJECT (test.device), "cleanup-test", &test);
++  g_object_set_data (G_OBJECT (test.usb), "cleanup-test", &test);
++  g_signal_connect (test.device, "removed", G_CALLBACK (removed), &test);
++  if (test.scenario == SUSPEND_ON_FINGER_STATUS)
++    g_signal_connect (test.device, "notify::finger-status", G_CALLBACK (finger_status_changed), &test);
++  g_assert_true (fp_device_open_sync (test.device, NULL, &error));
++  g_assert_no_error (error);
++
++  test.print = g_object_ref_sink (fp_print_new (test.device));
++  fpi_print_set_type (test.print, FPI_PRINT_SDCP);
++  fpi_print_set_device_stored (test.print, TRUE);
++  fpi_sdcp_device_set_print_id (test.print, id);
++  test.gallery = g_ptr_array_new ();
++  g_ptr_array_add (test.gallery, test.print);
++
++  start_identify (&test);
++  send_identity_reply (&test);
++  if (test.scenario == FINISH_INSIDE_MATCH_CALLBACK)
++    {
++      g_assert_true (test.match_data_destroyed);
++      g_assert_cmpuint (test.match_calls, ==, 1);
++      g_assert_null (test.transfer);
++      g_assert_cmpint (fpi_device_get_current_action (test.device), ==, FPI_DEVICE_ACTION_NONE);
++    }
++  else
++    {
++      start_clear (&test);
++      if (test.scenario < CLEAR_ZERO_OUT)
++        finish_clear (&test);
++      check_result (&test);
++    }
++
++  if (test.scenario == SUSPEND_AND_CANCEL_DURING_REPORT || test.scenario == SUSPEND_ON_FINGER_STATUS)
++    {
++      g_autoptr(GAsyncResult) close_result = NULL;
++
++      g_assert_nonnull (test.suspend_result);
++      g_assert_true (fp_device_suspend_finish (test.device, test.suspend_result, &error));
++      g_assert_no_error (error);
++      assert_identify_error (&test, FP_DEVICE_ERROR_BUSY);
++      fp_device_close (test.device, NULL, store_result, &close_result);
++      g_assert_cmpint (fpi_device_get_current_action (test.device), ==, FPI_DEVICE_ACTION_CLOSE);
++      fp_device_resume (test.device, NULL, store_result, &test.resume_result);
++      g_assert_null (test.resume_result);
++      drain_main_context ();
++      g_assert_nonnull (close_result);
++      g_assert_nonnull (test.resume_result);
++      g_assert_true (fp_device_close_finish (test.device, close_result, &error));
++      g_assert_no_error (error);
++      g_assert_true (fp_device_resume_finish (test.device, test.resume_result, &error));
++      g_assert_no_error (error);
++    }
++
++  if (test.scenario == WAKE_DURING_CLEAR)
++    {
++      g_assert_nonnull (test.suspend_result);
++      g_assert_nonnull (test.resume_result);
++      g_assert_true (fp_device_resume_finish (test.device, test.resume_result, &error));
++      g_assert_no_error (error);
++      g_assert_false (fp_device_suspend_finish (test.device, test.suspend_result, &error));
++      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++      g_clear_error (&error);
++      g_clear_object (&test.suspend_result);
++      g_clear_object (&test.resume_result);
++    }
++
++  if (failed_cleanup)
++    assert_identify_error (&test, FP_DEVICE_ERROR_PROTO);
++  else if (test.scenario == IDENTIFY_MATCH || test.scenario == CANCEL_DURING_REPORT ||
++           test.scenario == WAKE_DURING_CLEAR)
++    {
++      /* The next action can run normally after the clear has drained. */
++      test.scenario = IDENTIFY_MATCH;
++      test.check_early = TRUE;
++      test.clear_reply_delivered = FALSE;
++      test.match_calls = 0;
++      g_clear_object (&test.result);
++      g_clear_object (&test.cancellable);
++      test.cancellable = g_cancellable_new ();
++      start_identify (&test);
++      send_identity_reply (&test);
++      start_clear (&test);
++      finish_clear (&test);
++      check_result (&test);
++    }
++
++  if (test.scenario == REMOVED_DURING_CLEAR)
++    {
++      g_assert_false (fp_device_close_sync (test.device, NULL, &error));
++      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
++      g_clear_error (&error);
++    }
++  else if (fp_device_is_open (test.device))
++    {
++      g_assert_true (fp_device_close_sync (test.device, NULL, &error));
++      g_assert_no_error (error);
++    }
++  if (failed_cleanup)
++    {
++      g_assert_false (fp_device_open_sync (test.device, NULL, &error));
++      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++      g_assert_null (test.transfer);
++    }
++
++  g_clear_object (&test.suspend_result);
++  g_clear_object (&test.resume_result);
++  g_clear_object (&test.result);
++  g_clear_pointer (&test.gallery, g_ptr_array_unref);
++  g_clear_object (&test.print);
++  g_clear_object (&test.cancellable);
++  g_clear_object (&test.usb);
++  g_clear_object (&test.device);
++}
++
++int
++main (int argc, char **argv)
++{
++  FpDeviceClass *klass = g_type_class_ref (fpi_device_egismoc_get_type ());
++  const struct
++  {
++    const char *name;
++    CleanupCase scenario;
++  } cases[] = {
++    { "identify-match", IDENTIFY_MATCH },
++    { "verify-match", VERIFY_MATCH },
++    { "other-release", OTHER_RELEASE },
++    { "other-product", OTHER_PRODUCT },
++    { "no-match-callback", NO_MATCH_CALLBACK },
++    { "wrong-mac", WRONG_MAC },
++    { "wrong-id", WRONG_ID },
++    { "no-match", NO_MATCH },
++    { "short-match", SHORT_MATCH },
++    { "bad-match-prefix", BAD_MATCH_PREFIX },
++    { "cancel-during-report", CANCEL_DURING_REPORT },
++    { "suspend-and-cancel-during-report", SUSPEND_AND_CANCEL_DURING_REPORT },
++    { "suspend-on-finger-status", SUSPEND_ON_FINGER_STATUS },
++    { "wake-during-clear", WAKE_DURING_CLEAR },
++    { "removed-during-clear", REMOVED_DURING_CLEAR },
++    { "finish-inside-match-callback", FINISH_INSIDE_MATCH_CALLBACK },
++    { "clear-bad-status", CLEAR_BAD_STATUS },
++    { "clear-truncated", CLEAR_TRUNCATED },
++    { "clear-bad-checksum", CLEAR_BAD_CHECKSUM },
++    { "clear-other-reply", CLEAR_OTHER_REPLY },
++    { "clear-timeout", CLEAR_TIMEOUT },
++    { "clear-zero-out", CLEAR_ZERO_OUT },
++    { "clear-partial-out", CLEAR_PARTIAL_OUT },
++  };
++
++  g_test_init (&argc, &argv, NULL);
++  /* Bypass physical USB open/close and wakeup configuration in FpDevice.
++   * The Egis close vfunc and all action/cancellation gates remain real. */
++  klass->type = FP_DEVICE_TYPE_VIRTUAL;
++  klass->open = test_open;
++  for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
++    {
++      g_autofree char *path = g_strconcat ("/egismoc/async-cleanup/", cases[i].name, NULL);
++
++      g_test_add_data_func (path, GINT_TO_POINTER (cases[i].scenario), test_cleanup);
++    }
++
++  return g_test_run ();
++}
