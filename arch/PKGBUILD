@@ -41,6 +41,7 @@ source=(
   '0004-sdcp-fix-intermittent-open-hang-on-short-host-privat.patch'
   '0005-egismoc-fail-the-task-SSM-on-identify-and-finger-wai.patch'
   '0006-egismoc-bounds-check-the-SDCP-ConnectResponse-agains.patch'
+  '0007-egismoc-bound-the-ET171-identify-interrupt-wait.patch'
   '0100-skip-unshipped-tests-examples.patch'
 )
 sha256sums=(
@@ -51,6 +52,7 @@ sha256sums=(
   'e5b2f97beffde25068a40e35753ee1e3e47706ed2fcd37199493878cfd5178e5'
   '8e835a0cb65334db7f6812ee7adae4c427badeeb4a76bf244581a11456ed08d1'
   'ba5ad1eebddd197c9bc17b5ae6565518788fa0190aa7824bd2b952a101723942'
+  'c7603e56d64d86a1aa03643aca76228a3144bbced04c7c80e8291e692d59c3d6'
   '81fe90c7dd03c78e8b2cee1ebf87c6326f573d60bb2df20af0cc32c14c9f3174'
 )
 
